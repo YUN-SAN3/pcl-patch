@@ -1,11 +1,14 @@
 // ════════════════════════════════════════════════════════════════════════════
 //  pcl-patcher  |  PCL2 下载限制解除补丁
 // ────────────────────────────────────────────────────────────────────────────
-//  作用域   PCL 2.99.0.0 / 2.99.0.1
+//  作用域   PCL 2.99.0.0 / 2.99.0.1（编译期常量裁剪，需重建方法体）
+//           PCL 2.99.1.0 / 2.99.1.1（运行期密钥开关，只需翻转开关）
 //  依赖     dnlib 4.5.0（以托管资源嵌入，运行时由 AssemblyResolve 取出）
-//  原理     VB 的 Const 在编译期内联，受影响方法体被折叠或裁掉，需按 IL 特征
-//           定位后用 dnlib 重建
-//  输出标签 [进度] [跳过] [错误] [建议] [等待]
+//  原理     两代限制的形态不同，入口先判定世代再分派：
+//           旧版 Const 在编译期内联，受影响方法体被折叠或裁掉，需按 IL 特征
+//           定位后用 dnlib 重建；新版改为运行期属性，正常逻辑仍在，只需让
+//           get_HasDeveloperKey 恒返回 True
+//  输出标签 [进度] [跳过] [错误] [建议] [信息] [等待]
 // ════════════════════════════════════════════════════════════════════════════
 
 using System;
@@ -16,8 +19,22 @@ using System.Runtime.CompilerServices;
 using dnlib.DotNet;
 using dnlib.DotNet.Emit;
 
+// ────────────────────────────────────────────────────────────────────────────
+//  程序集标识
+//  版本约定  主版本跟随功能代际：V2 = 仅支持 2.99.0.x（重建 6 处），
+//            V3 = 增加 2.99.1.x 的运行期开关分支
+// ────────────────────────────────────────────────────────────────────────────
+[assembly: AssemblyTitle("pcl-patcher")]
+[assembly: AssemblyDescription("PCL2 MC 下载与整合包安装解锁补丁")]
+[assembly: AssemblyProduct("pcl-patcher")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
+
 static class Patcher
 {
+    // [版本] 打印用，与上方 AssemblyVersion 保持同步
+    const string ToolVersion = "3.0";
+
     // [状态] 当前加载的目标模块，全部补丁方法共享
     static ModuleDefMD mod;
 
@@ -145,7 +162,8 @@ static class Patcher
     static void ShowGuide()
     {
         Console.WriteLine("────────────────────────────────────────────");
-        Console.WriteLine("  PCL2 解锁补丁");
+        Console.WriteLine("  PCL2 解锁补丁  V" + ToolVersion);
+        Console.WriteLine("  支持 2.99.0.0 / 2.99.0.1 / 2.99.1.0 / 2.99.1.1");
         Console.WriteLine("────────────────────────────────────────────");
         Console.WriteLine();
         Console.WriteLine("[说明] 为 PCL2 原版 exe 打补丁，恢复 MC 下载与整合包安装");
@@ -239,17 +257,25 @@ static class Patcher
         }
 
         Console.WriteLine();
+        Console.WriteLine("[信息] 补丁器  V" + ToolVersion);
         Console.WriteLine("[信息] 源文件  " + Path.GetFullPath(src));
         Console.WriteLine("[信息] 程序集  " + mod.Assembly.FullName);
         Console.WriteLine("[信息] 输出到  " + Path.GetFullPath(dst));
         Console.WriteLine();
 
-        PatchRestrictConstant();
-        PatchLoaderInit();
-        PatchVisibility();
-        PatchModpackInstall();
-        PatchModpackInstallNoArg();
-        PatchLeftNav();
+        // [分派] 两代限制的形态不同，按元数据特征选择补丁路径：
+        //        旧版是编译期常量（字段存在），新版是运行期属性（字段已删除）
+        if (IsRuntimeGateBuild())
+            PatchRuntimeGate();
+        else
+        {
+            PatchRestrictConstant();
+            PatchLoaderInit();
+            PatchVisibility();
+            PatchModpackInstall();
+            PatchModpackInstallNoArg();
+            PatchLeftNav();
+        }
 
         mod.Write(dst);
 
@@ -283,6 +309,111 @@ static class Patcher
 
         Skip("类型缺失：" + name);
         return null;
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  世代判定
+    //  依据      2.99.0.x 用常量 RestrictMcDownload 控制下载是否可用；
+    //            2.99.1.x 删除该常量，改由属性 HasDeveloperKey 在运行期判定
+    //  判据      常量字段缺失 + 静态无参 Boolean 属性存在 → 新版
+    //  备注      两个特征都取自元数据，不依赖版本号或文件哈希
+    // ════════════════════════════════════════════════════════════════════════
+    static bool IsRuntimeGateBuild()
+    {
+        TypeDef secret = mod.Find("PCL.ModSecret", false);
+        if (secret == null) return false;
+        if (secret.FindField("RestrictMcDownload") != null) return false;
+        return FindRuntimeGate(secret) != null;
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    //  运行期开关定位
+    //  签名      static Boolean get_HasDeveloperKey()
+    //  [说明]    同名但带参数、非静态或无方法体的成员一律不认，避免误伤
+    // ────────────────────────────────────────────────────────────────────────
+    static MethodDef FindRuntimeGate(TypeDef secret)
+    {
+        foreach (MethodDef m in secret.Methods)
+        {
+            if (m.Name.String != "get_HasDeveloperKey") continue;
+            if (!m.IsStatic) continue;
+            if (!m.HasBody) continue;
+            if (m.MethodSig.Params.Count != 0) continue;
+            if (m.ReturnType.ElementType != ElementType.Boolean) continue;
+            return m;
+        }
+        return null;
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  新版补丁  运行期开关恒真
+    //  目标      PCL.ModSecret.get_HasDeveloperKey()
+    //  依据      该属性读配置项后解密比对，受限入口全部用 If Not HasDeveloperKey
+    //            分流，被限制的是分支走向而非功能代码，正常逻辑完整保留
+    //  操作      方法体整体改写为 ldc.i4.1; ret
+    //  判据      static / 无参 / 返回 Boolean 三条件同时命中
+    //  风险      原方法体内有 Monitor.Enter 包裹的静态局部初始化，改写时必须
+    //            连异常处理区与局部变量表一起清空，否则残留的保护区间会指向
+    //            已经不存在的指令，导致 JIT 拒绝加载
+    // ════════════════════════════════════════════════════════════════════════
+    static void PatchRuntimeGate()
+    {
+        TypeDef secret = FindType("PCL.ModSecret", true);
+
+        MethodDef gate = FindRuntimeGate(secret);
+        if (gate == null)
+            throw new Exception("方法缺失：ModSecret.get_HasDeveloperKey。目标可能不是 PCL2，或版本差异过大。");
+
+        int before = gate.Body.Instructions.Count;
+
+        // [改写] 保留方法本身，只替换实现
+        CilBody body = gate.Body;
+        body.Instructions.Clear();
+        body.ExceptionHandlers.Clear();
+        body.Variables.Clear();
+        body.InitLocals = true;
+        body.MaxStack = 1;
+        body.Instructions.Add(Instruction.Create(OpCodes.Ldc_I4_1));
+        body.Instructions.Add(Instruction.Create(OpCodes.Ret));
+
+        Console.WriteLine("[进度] 1/1  开发者密钥开关 → 恒为 True（" + before + " 条指令 → 2 条）");
+
+        // [清点] 只作展示，让使用者知道哪些入口随之解除
+        List<string> sites = FindGateCallers(gate);
+        Console.WriteLine("[信息] 受限入口  " + sites.Count + " 处，已随开关解除");
+        for (int i = 0; i < sites.Count; i++)
+            Console.WriteLine("         " + sites[i]);
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    //  受限入口清点
+    //  [说明]    按名字与声明类型匹配，不依赖方法引用是否已被解析
+    // ────────────────────────────────────────────────────────────────────────
+    static List<string> FindGateCallers(MethodDef gate)
+    {
+        List<string> found = new List<string>();
+
+        foreach (TypeDef t in mod.GetTypes())
+        {
+            foreach (MethodDef m in t.Methods)
+            {
+                if (!m.HasBody || m == gate) continue;
+
+                foreach (Instruction ins in m.Body.Instructions)
+                {
+                    IMethod im = ins.Operand as IMethod;
+                    if (im == null) continue;
+                    if (im.Name.String != gate.Name.String) continue;
+                    if (im.DeclaringType == null) continue;
+                    if (im.DeclaringType.FullName != gate.DeclaringType.FullName) continue;
+
+                    found.Add(t.FullName + "::" + m.Name);
+                    break;
+                }
+            }
+        }
+
+        return found;
     }
 
     // ════════════════════════════════════════════════════════════════════════
