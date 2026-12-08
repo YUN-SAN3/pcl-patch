@@ -21,19 +21,19 @@ using dnlib.DotNet.Emit;
 
 // ────────────────────────────────────────────────────────────────────────────
 //  程序集标识
-//  版本约定  主版本跟随功能代际：V2 = 仅支持 2.99.0.x（重建 6 处），
-//            V3 = 增加 2.99.1.x 的运行期开关分支
+//  版本      次版本号随支持范围递增：1.2.0 起同时覆盖 2.99.0.x 与 2.99.1.x
 // ────────────────────────────────────────────────────────────────────────────
 [assembly: AssemblyTitle("pcl-patcher")]
 [assembly: AssemblyDescription("PCL2 MC 下载与整合包安装解锁补丁")]
 [assembly: AssemblyProduct("pcl-patcher")]
-[assembly: AssemblyVersion("3.0.0.0")]
-[assembly: AssemblyFileVersion("3.0.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("v1.2.0")]
 
 static class Patcher
 {
-    // [版本] 打印用，与上方 AssemblyVersion 保持同步
-    const string ToolVersion = "3.0";
+    // [版本] 打印用，与上方程序集标识保持同步
+    const string ToolVersion = "1.2.0";
 
     // [状态] 当前加载的目标模块，全部补丁方法共享
     static ModuleDefMD mod;
